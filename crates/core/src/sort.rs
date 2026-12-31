@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::collate::ordinal;
 use crate::entry::{Entry, EntryKind};
 use crate::search::SearchHit;
 use crate::time::civil_from_days;
@@ -197,6 +198,8 @@ pub fn name_bucket(name: &str) -> u8 {
     };
     let letter = if c.is_ascii() {
         c
+    } else if ordinal::leading(name).is_some() {
+        return 0;
     } else {
         match crate::pinyin::initial(c) {
             Some(initial) => initial,
@@ -879,7 +882,7 @@ struct TypeKey {
 impl TypeKey {
     fn of(e: &Entry) -> Self {
         let text = type_text(e);
-        let collation = crate::collate::available().then(|| crate::collate::key(&text));
+        let collation = crate::collate::available().then(|| crate::collate::text_key(&text));
         Self { text, collation }
     }
 }
@@ -950,13 +953,13 @@ fn type_cmp(a: &Entry, b: &Entry, types: &TypeKeys) -> Ordering {
     types.cmp(a, b)
 }
 
-/// File Explorer's name order (`collate.rs`), or the natural, case-insensitive order where Windows
+/// Arke's name order (`collate.rs`), or the natural, case-insensitive order where Windows
 /// can't give it; then the exact name so the order is total.
 pub fn name_cmp(a: &Entry, b: &Entry) -> Ordering {
     let ord = if crate::collate::available() {
         a.collation().cmp(b.collation())
     } else {
-        natural_cmp(&a.shown_key(), &b.shown_key())
+        natural_name_cmp(&a.shown_key(), &b.shown_key())
     };
     ord.then_with(|| a.name.cmp(&b.name))
 }
@@ -967,7 +970,7 @@ pub fn text_cmp(a: &str, b: &str) -> Ordering {
     let ord = if crate::collate::available() {
         crate::collate::key(a).cmp(&crate::collate::key(b))
     } else {
-        natural_cmp(&a.to_lowercase(), &b.to_lowercase())
+        natural_name_cmp(&a.to_lowercase(), &b.to_lowercase())
     };
     ord.then_with(|| a.cmp(b))
 }
@@ -992,7 +995,7 @@ impl NameKey {
         Self(if crate::collate::available() {
             KeyOrder::Collated(crate::collate::key(name))
         } else {
-            KeyOrder::Natural(name.to_lowercase())
+            KeyOrder::Natural(ordinal::normalize(name).to_lowercase())
         })
     }
 
@@ -1018,6 +1021,11 @@ impl PartialOrd for NameKey {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
+}
+
+/// The fallback for names without Windows sort keys. Leave the general text comparator alone.
+fn natural_name_cmp(a: &str, b: &str) -> Ordering {
+    natural_cmp(&ordinal::normalize(a), &ordinal::normalize(b))
 }
 
 /// Natural sort: digit runs compare numerically (file2 < file10), everything else per char, with
@@ -1191,6 +1199,13 @@ mod tests {
     use super::*;
     use crate::entry::EntryKind;
     use crate::time::days_from_civil;
+
+    #[test]
+    fn chinese_ordinals_in_the_natural_fallback() {
+        assert_eq!(natural_name_cmp("第九次", "第十次"), Ordering::Less);
+        assert_eq!(natural_name_cmp("第十一章", "第2章"), Ordering::Greater);
+        assert_eq!(natural_name_cmp("第一百章", "第100章"), Ordering::Equal);
+    }
 
     #[test]
     fn natural_order() {
@@ -1830,6 +1845,8 @@ mod tests {
     #[test]
     fn name_and_size_buckets() {
         assert_eq!(name_bucket("7up"), 0);
+        assert_eq!(name_bucket("十、练习"), 0);
+        assert_eq!(name_bucket("三国演义"), 19);
         assert_eq!(name_bucket("apple"), 1);
         assert_eq!(name_bucket("Zebra"), 26);
         // Chinese by the first character's pinyin initial, Simplified and Traditional alike
@@ -2299,7 +2316,8 @@ mod tests {
         let mut v = vec![f("a.t331x"), f("b.t331i"), f("c.t331d")];
         spec.sort(&mut v);
         // The order is the user's language's: the same as the keys'.
-        let key = |e: &Entry| crate::collate::key(&crate::format::type_label(e).to_lowercase());
+        let key =
+            |e: &Entry| crate::collate::text_key(&crate::format::type_label(e).to_lowercase());
         for w in v.windows(2) {
             assert!(key(&w[0]) <= key(&w[1]), "{:?}", names(&v));
         }

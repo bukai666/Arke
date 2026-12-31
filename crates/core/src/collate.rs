@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Additional terms under section 7 of the license: see NOTICE.
 
-//! Name order as File Explorer has it (#331): Windows' sort keys for the user's language, with
+//! Name order based on File Explorer (#331): Windows' sort keys for the user's language, with
 //! numbers compared as numbers and case ignored. Arke's own order (`sort::natural_cmp`) compared
 //! everything that isn't ASCII by code point, so names in Japanese, Chinese and other scripts came
 //! out in a different order than in File Explorer, most of all with Japanese as the system
-//! language.
+//! language. For Chinese ordinals we first spell the number in digits for the sort key only.
 //!
 //! A sort key is bytes that compare the way the names do (`LCMapStringEx` with `LCMAP_SORTKEY`).
 //! Comparing two names through Windows on every comparison is five times slower than Arke's order;
@@ -23,6 +23,8 @@ use std::sync::{Arc, OnceLock};
 
 use crate::entry::Entry;
 
+pub(crate) mod ordinal;
+
 /// Below this many entries keys are made on the calling thread.
 const PARALLEL_FROM: usize = 4096;
 
@@ -36,6 +38,11 @@ pub fn available() -> bool {
 /// be) gets one that sorts after every real key, in natural order among themselves, so the order
 /// stays total.
 pub(crate) fn key(name: &str) -> Arc<[u8]> {
+    text_key(&ordinal::normalize(name))
+}
+
+/// Type labels use the system order without filename-specific rules.
+pub(crate) fn text_key(name: &str) -> Arc<[u8]> {
     imp::key(name).unwrap_or_else(|| {
         let mut out = vec![0xFF, 0xFF];
         out.extend_from_slice(name.to_lowercase().as_bytes());
@@ -265,6 +272,56 @@ mod tests {
             );
         }
         assert_eq!(imp::key("").as_deref(), Some(&[][..]));
+    }
+
+    #[test]
+    fn chinese_ordinals_sort_by_value_in_both_directions() {
+        let names = [
+            "第二次上机.docx",
+            "第六次上机.docx",
+            "第三次上机.docx",
+            "第四次上机.docx",
+            "第五次上机.docx",
+            "第一次上机.jpg",
+        ];
+        let mut entries = names.map(file);
+        for ascending in [true, false] {
+            SortSpec::by(SortColumn::Name, ascending, false).sort(&mut entries);
+            let mut expected = [names[5], names[0], names[2], names[3], names[4], names[1]];
+            if !ascending {
+                expected.reverse();
+            }
+            assert_eq!(entries.each_ref().map(Entry::shown_name), expected);
+        }
+    }
+
+    #[test]
+    fn chinese_ordinals_agree_across_name_comparisons() {
+        use crate::sort::{NameKey, text_cmp};
+
+        let expected = [
+            "第九章",
+            "第10章",
+            "第十一章",
+            "第十二章第二节",
+            "第十二章第十节",
+            "第二十章",
+            "第一百章",
+        ];
+        let mut names = expected;
+        names.reverse();
+        assert_eq!(sorted(&names), expected);
+        names.sort_by(|a, b| text_cmp(a, b));
+        assert_eq!(names, expected);
+        names.reverse();
+        names.sort_by_cached_key(|name| NameKey::new(name));
+        assert_eq!(names, expected);
+        assert_eq!(
+            sorted(&["十.txt", "二.txt", "一.txt"]),
+            ["一.txt", "二.txt", "十.txt"]
+        );
+        // Original names break ties between equivalent spellings.
+        assert_eq!(sorted(&["第二次", "第2次"]), ["第2次", "第二次"]);
     }
 
     #[test]
